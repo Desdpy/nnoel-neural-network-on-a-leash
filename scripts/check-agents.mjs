@@ -86,60 +86,24 @@ const walk = (dir, filter = () => true, depth = 0) => {
 check("§3 frontend has exactly N .tsx files", () => {
   const exp = docNum(/Only \*\*(\d+)\*\* `\.tsx` files exist/, "tsx count");
   if (exp.err) throw new Error(exp.err);
-  // The documented count includes the bundled plugin's frontend, which lives
-  // in gitignored plugins/. As with the other gitignore-dependent checks, we
-  // skip rather than fail on a clean clone where it isn't present — and the
-  // full count is still verified whenever plugins/ exists (the authoring env).
-  if (!existsSync(join(ROOT, "plugins"))) {
-    return { skipped: true, detail: "plugins/ is gitignored and not present" };
-  }
-  const files = [
-    ...walk("frontend/src", (p) => p.endsWith(".tsx")),
-    ...walk("plugins", (p) => p.endsWith(".tsx")),
-  ];
+  // Counts ONLY the tracked `frontend/src` files. Plugin panels live under
+  // gitignored `plugins/` and change per-user, so they are deliberately NOT
+  // included — same reason §3 no longer pins the website/icon counts.
+  const files = walk("frontend/src", (p) => p.endsWith(".tsx"));
   const got = files.length;
   return {
     ok: got === exp.value,
-    detail: `AGENTS.md says ${exp.value}, repo has ${got}` + (FIX ? `\n        files: ${files.join(", ")}` : ""),
+    detail: `AGENTS.md says ${exp.value}, frontend/src has ${got}` + (FIX ? `\n        files: ${files.join(", ")}` : ""),
   };
 });
 
-// These two compare against a *personalised, gitignored* config.toml. A
-// pristine template (zero `[[websites.entries]]`) is a fresh `cp
-// config.example.toml config.toml`, which is NOT the documented personal
-// setup — so skip, like the other gitignore-dependent checks. A config with
-// ANY entries is a real config and is still compared. See docs/DECISIONS.md.
-const HAS_WEBSITES = (toml) => /^\s*\[\[websites\.entries\]\]/m.test(toml);
-
-check("§3 config.toml has N website entries", () => {
-  const exp = docNum(/live `config\.toml` has \*\*(\d+)\*\* `\[\[websites\.entries\]\]`/, "website count");
-  if (exp.err) throw new Error(exp.err);
-  const toml = read("config.toml");
-  if (!toml) return { skipped: true, detail: "config.toml is gitignored and not present" };
-  const got = (toml.match(/^\s*\[\[websites\.entries\]\]/gm) ?? []).length;
-  if (!HAS_WEBSITES(toml)) return { skipped: true, detail: "template config.toml has no websites (personal setup not present)" };
-  return { ok: got === exp.value, detail: `AGENTS.md says ${exp.value}, config.toml has ${got}` };
-});
-
-check("§3 N of those have new_tab = true", () => {
-  // The doc wraps this across a line ("**19 with\n  `new_tab = true`**"),
-  // so the pattern must tolerate whitespace and newlines.
-  const exp = docNum(/\*\*(\d+)\s+with\s+`new_tab = true`/, "new_tab=true count");
-  if (exp.err) throw new Error(exp.err);
-  const toml = read("config.toml");
-  if (!toml) return { skipped: true, detail: "config.toml not present" };
-  if (!HAS_WEBSITES(toml)) return { skipped: true, detail: "template config.toml has no websites (personal setup not present)" };
-  const got = (toml.match(/^\s*new_tab\s*=\s*true/gm) ?? []).length;
-  return { ok: got === exp.value, detail: `AGENTS.md says ${exp.value}, config.toml has ${got}` };
-});
-
-check("§3 data/icons has N PNGs", () => {
-  const exp = docNum(/Icons live in `data\/icons\/` \((\d+) PNGs/, "icon count");
-  if (exp.err) throw new Error(exp.err);
-  const icons = walk("data/icons", (p) => p.endsWith(".png"));
-  if (!icons.length) return { skipped: true, detail: "data/ is gitignored and not present" };
-  return { ok: icons.length === exp.value, detail: `AGENTS.md says ${exp.value}, found ${icons.length}` };
-});
+// NOTE: we deliberately do NOT pin the number of `[[websites.entries]]`, the
+// new_tab split, or the icon-file count. Those live in `config.toml` and
+// `data/icons/`, which are gitignored, per-machine and expected to change
+// freely — a check that fails whenever the user edits their own bookmarks is
+// noise that trains people to ignore the checker. §3 describes their
+// *semantics* instead. (Reverting this to count-pinning was tried and backed
+// out; see docs/DECISIONS.md.)
 
 check("§3 backend/requirements.txt lists N deps", () => {
   const exp = docNum(/requirements\.txt`, \*\*all unpinned\*\*\): ([a-z])/, "dep list");
@@ -336,21 +300,12 @@ check("§2 the stale claims are still stale (or fix §2)", () => {
   };
 });
 
-check("§10 plugin id mismatch still present (or fix §10)", () => {
-  const be = read("plugins/nnoel-time-plugin/backend/plugin.py");
-  const fe = read("plugins/nnoel-time-plugin/frontend/index.tsx");
-  if (!be || !fe) return { skipped: true, detail: "bundled plugin not present" };
-  const bId = /id\s*=\s*["']([\w-]+)["']/.exec(be)?.[1];
-  const fId = /id:\s*["']([\w-]+)["']/.exec(fe)?.[1];
-  const docSaysMismatch = DOC.includes('declares\n  `id = "time"') || DOC.includes('`id = "time"`');
-  const mismatch = bId !== fId;
-  return {
-    ok: mismatch === docSaysMismatch,
-    detail: mismatch
-      ? `backend id="${bId}" vs frontend id="${fId}" — mismatch ${docSaysMismatch ? "is" : "is NOT"} documented in §10`
-      : `ids now match ("${bId}") — §10's mismatch note is stale, remove it`,
-  };
-});
+// NOTE: we no longer verify the bundled plugin's backend/frontend `id`
+// mismatch. It read `plugins/nnoel-time-plugin/…`, a gitignored, per-user
+// file that may be absent or entirely different — a check must not assume a
+// specific plugin exists (same reason we dropped the website/icon counts).
+// If a plugin's id mismatch is a live concern, it belongs in that plugin's own
+// tests, not the repo freshness check.
 
 check("disposal detaches from the scene, not just frees GPU resources", () => {
   // Regression guard. Disposal that frees geometry/materials but leaves the

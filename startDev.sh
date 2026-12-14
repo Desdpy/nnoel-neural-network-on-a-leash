@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
-# Start Nnoel directly (no Docker) — builds the frontend, activates venv, downloads models if missing
+# Start Nnoel directly, without Docker: build the frontend, make sure the
+# Python deps are importable, fetch the voice models, then exec the backend
+# (which serves ``frontend/dist`` and the API on the same port). Run it from
+# the repo root. It deliberately does *not* create the venv or pip install —
+# see the guard below and AGENTS.md §4.9.
 set -e
 
 echo "==> Building frontend..."
@@ -23,85 +27,30 @@ cd frontend && npm run build && cd ..
 echo ""
 echo "==> Starting..."
 
-# Activate the Python virtual environment if it exists
+# Activate the venv if it exists, and fail fast when the deps are missing.
+# Current distros are PEP 668 "externally managed", so a venv is a prerequisite
+# rather than something to silently create here; without it the server dies a
+# few lines later on ``import fastapi`` with a much less helpful message. Only
+# fastapi/uvicorn are required — sherpa-onnx stays optional (AGENTS.md §4.9c).
 VENV_DIR="backend/.venv"
 if [ -d "$VENV_DIR" ]; then
     source "$VENV_DIR/bin/activate"
 fi
+if ! python3 -c "import fastapi, uvicorn" 2>/dev/null; then
+    echo "Python deps missing. Create the venv once with:" >&2
+    echo "    python3.12 -m venv $VENV_DIR" >&2
+    echo "    $VENV_DIR/bin/pip install -r backend/requirements.txt" >&2
+    echo "(3.12 or 3.13 — sherpa-onnx ships no cp314 wheel)" >&2
+    exit 1
+fi
 
-MODEL_DIR="models"
-
-# Download a single model file only if it's not already present
-download_if_missing() {
-    url="$1"
-    path="$2"
-    if [ -z "$url" ] || [ -z "$path" ]; then
-        return
-    fi
-    if [ ! -f "$path" ]; then
-        echo "Downloading $path ..."
-        mkdir -p "$(dirname "$path")"
-        curl -#L -o "$path" "$url"
-    fi
-}
-
-# Download a tarball and extract it into a target directory only if
-# the directory is missing.  ``marker`` is a file inside the tarball
-# whose presence is used to detect an existing install (the tarball
-# extracts to a subdirectory named after the archive, so we check for
-# one of its expected files instead of the directory itself).
-download_and_extract_if_missing() {
-    url="$1"
-    target_dir="$2"
-    marker="$3"
-    if [ -z "$url" ] || [ -z "$target_dir" ] || [ -z "$marker" ]; then
-        return
-    fi
-    if [ -f "$marker" ]; then
-        return
-    fi
-    echo "Downloading and extracting $target_dir ..."
-    mkdir -p "$target_dir"
-    tmp_archive="$(mktemp /tmp/nnoel-model-XXXXXX.tar.bz2)"
-    # ``-f`` fails the script on a non-2xx response so we never
-    # extract a truncated / HTML error page.
-    if ! curl -#fL -o "$tmp_archive" "$url"; then
-        echo "Download failed: $url" >&2
-        rm -f "$tmp_archive"
-        return 1
-    fi
-    tar xf "$tmp_archive" -C "$target_dir"
-    rm -f "$tmp_archive"
-}
-
-# --- TTS (Piper VITS amy-medium) ---
-TTS_MODEL_DIR="$MODEL_DIR/tts/vits-piper-en_US-amy-medium"
-download_and_extract_if_missing \
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-medium.tar.bz2" \
-    "$MODEL_DIR/tts" \
-    "$TTS_MODEL_DIR/en_US-amy-medium.onnx"
-
-# --- STT (Silero VAD + Parakeet TDT 0.6B v3 int8) ---
-STT_MODEL_DIR="$MODEL_DIR/stt/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
-download_if_missing \
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx" \
-    "$MODEL_DIR/stt/silero_vad.onnx"
-download_and_extract_if_missing \
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2" \
-    "$MODEL_DIR/stt" \
-    "$STT_MODEL_DIR/encoder.int8.onnx"
-
-# --- Spoken Language ID (Whisper-tiny int8) ---
-# Used to auto-detect the language of each transcribed utterance
-# so the server can emit a ``lang`` field on the ``final`` WebSocket
-# event.  The Whisper-tiny multilingual model covers ~30 languages
-# and runs at ~RTF 0.04 on a single x86 CPU thread, so per-utterance
-# detection adds <100 ms to the STT pipeline.  ~98 MB extracted.
-LID_MODEL_DIR="$MODEL_DIR/lid/sherpa-onnx-whisper-tiny"
-download_and_extract_if_missing \
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.tar.bz2" \
-    "$MODEL_DIR/lid" \
-    "$LID_MODEL_DIR/tiny-encoder.int8.onnx"
+# Voice models (TTS + its Piper lexicon, STT + Silero VAD, spoken-language ID)
+# are fetched by one script so the URL list exists in exactly one place, and it
+# is idempotent: every download is skipped when its marker file is present.
+# Do not inline the list here again — when it was duplicated across both
+# scripts, the Piper lexicon was added to one and not the other, which made
+# TTS silently produce no audio on this path (AGENTS.md §4.10).
+bash scripts/fetch-models.sh
 
 # Run the FastAPI server
 python3 backend/server.py

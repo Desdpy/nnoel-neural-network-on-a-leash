@@ -15,6 +15,233 @@ adjective. If a measurement wasn't possible, say so rather than implying one.
 
 ---
 
+## 2026-12-14 — `start.sh` is not a standalone installer, and the default `llama.url` cannot work inside the container
+
+**Context:** The user asked whether a fresh host can just download and run
+`start.sh`. Tested it directly, and testing surfaced a live bug in the
+`services` deployment.
+**Measured (this box, Docker 29.8.1 / Compose v5.5.1 on the remote):**
+- `start.sh` alone in an empty directory dies at the config guard:
+  `cp: cannot stat 'config.example.toml': No such file or directory`, exit 1
+  (`set -e`). It is a *repo* script, not an installer.
+- With `config.example.toml` but no `docker-compose.yml`, the guard passes and
+  compose fails with `no configuration file provided: not found`. So the real
+  install unit is the repo checkout — `start.sh` adds only pre-flight.
+- The published image is **anonymously pullable**: a tokenless
+  `GET /token?scope=repository:desdpy/nnoel-neural-network-on-a-leash:pull` +
+  `GET …/manifests/latest` → **HTTP 200** (and `/v2/` without auth → 401, as
+  expected). No registry login is needed on a fresh host.
+- `config.toml` ships `llama.url = "http://localhost:11434"`, and neither
+  compose file sets `network_mode`, `extra_hosts` or `host.docker.internal`.
+  On the default bridge network that URL is the **container's own loopback**.
+  On `services` this is not hypothetical: inside `nnoel-nnoel-1`,
+  `httpx.get("http://localhost:11434/v1/models")` →
+  **`ConnectError: [Errno 111] Connection refused`**, while
+  `http://llm:8080/v1/models` → **200** with the Gemma model listed
+  (`nnoel-llm-1` is on the same `nnoel_default` network with the network alias
+  `llm`, container port 8080, published as `0.0.0.0:11434`). `172.17.0.1:11434`
+  (bridge gateway → host publish) is reachable too. So chat on that deployment
+  is misconfigured; 24 h of logs contain zero connect errors only because
+  nothing has hit `/chat` from it.
+- **`GET /ping` cannot detect any of this.** It returns 200 on `services`
+  despite the refused LLM, because it only calls `get_llm()`, which constructs
+  an `httpx.Client(base_url=…)` — no socket is opened until a request is made.
+  Its `except (RuntimeError, OSError, ValueError) → 503` path and its docstring
+  ("503 if the LLM model isn't loaded yet") are leftovers from the in-process
+  `llama-cpp-python` era (§2).
+**Decision:** Docs corrected only — new §4 gotcha (12) covering the container
+loopback rule and the useless `/ping`, and §3's endpoint table no longer claims
+`/ping` reports LLM health. The `services` `config.toml` was **not** touched:
+pointing it at `http://llm:8080` (or adding
+`extra_hosts: ["host.docker.internal:host-gateway"]` to the compose files, or
+making `/ping` actually `GET /v1/models`) each change runtime behaviour or a
+published interface, so they are the owner's call.
+**Measured (cost):** not a perf claim. Documentation + one config file; no code
+paths altered. `node scripts/check-agents.mjs` → 20 passed, 0 skipped,
+0 failed.
+**Supersedes:** / none — but it invalidates the "`/ping` is a health check"
+assumption any future debugging may lean on.
+
+---
+
+## 2026-12-14 — Entrypoint audit: one launcher per execution mode, one URL list
+
+**Context:** The repo has ~7 ways to start things (`docker-compose.yml`,
+`docker-compose.dev.yml`, `docker-compose.llama.yml`, `start.sh`,
+`startDev.sh`, `backend/entrypoint.sh`, `npm --prefix frontend run dev/build`,
+plus bare `python3 backend/server.py`). The user asked what each is for and
+whether they still make sense. Audited all of them against the scripts.
+**Findings (what each is actually for):**
+- `docker-compose.yml` (prebuilt `ghcr.io` image) and `docker-compose.dev.yml`
+  differ by **exactly two lines** — the header comment and `image:` vs
+  `build: .` — everything else (ports, the four mounts, restart policy) is
+  duplicated verbatim.
+- `start.sh` = pre-flight (docker installed / daemon reachable / Compose v2 /
+  `config.toml` is a file) + `docker compose up`, which resolves
+  `docker-compose.yml` by default. So the *prebuilt* path is scripted and the
+  *build-from-source* path is not.
+- `startDev.sh` = no-Docker loop: `npm install` if needed → `npm run build` →
+  activate `backend/.venv` if present → download voice models → exec
+  `backend/server.py` (which serves `frontend/dist` itself).
+- `backend/entrypoint.sh` = container-only: config-file check, rebuild the
+  bundle **only if** frontend plugins are mounted, exec the server.
+- `scripts/fetch-models.sh` was written as a standalone copy of `startDev.sh`'s
+  download block.
+- `npm run dev` is a trap, not an entrypoint: `vite.config.ts` sets only
+  `server.host`, so `/config` 404s from :5173 (§2).
+- `docker-compose.llama.yml` is a host-specific GPU example that contradicts the
+  CPU-first target (§4.7).
+**Decision:** Keep one launcher per execution mode (`start.sh` for Docker,
+`startDev.sh` for no-Docker, `entrypoint.sh` inside the image) — that split is
+sound. Fix what had drifted:
+1. `startDev.sh` now **calls `scripts/fetch-models.sh`** instead of repeating
+   the URL list. This was a live bug, not cosmetics: the copy in `startDev.sh`
+   never gained the Piper lexicon when sherpa-onnx v2 made it mandatory, so the
+   no-Docker loop reproduced the silent-TTS failure (§4.10) on every fresh box.
+   `startDev.sh` went 107 → 56 lines and the lexicon is now fetched on both
+   paths.
+2. `startDev.sh` now fails with the exact two commands when
+   `import fastapi, uvicorn` fails, instead of dying mid-boot. It still does not
+   create the venv: on PEP 668 hosts that is the user's choice of interpreter,
+   and §4.9 fixes which versions work.
+3. `.dockerignore` listed `docker-compose.prod.yml`, a file that does not exist,
+   and missed the two that do → replaced with `docker-compose*.yml` plus both
+   launchers.
+4. `README.md` prescribed three commands that cannot work: `./startProd.sh` (no
+   such file), `docker compose -f docker-compose.prod.yml up --build` (no such
+   file), and "`cd backend && python server.py`" without a built `dist`. It also
+   claimed `--build` can bake plugins into the image — `.dockerignore` strips
+   `plugins/` on purpose, so it never can. Rewritten to the real commands.
+**Measured:** Not a perf claim. `bash scripts/fetch-models.sh` is idempotent
+(five `==> present:` lines, `ALL_MODELS_DONE`, no downloads). The new
+dependency guard was extracted and run both ways: no venv → prints the two
+commands, exit 1; in-repo with the venv activated → falls through silently.
+`bash -n` clean on all three scripts; `node scripts/check-agents.mjs` → 20
+passed, 0 skipped, 0 failed; frontend `build` (tsc) unaffected.
+**Open (deliberately not done — each changes documented commands, so it needs
+the owner's call):** collapse the two compose files into one plus a
+`docker-compose.build.yml` override containing only `build: .`; let the
+Dockerfile run `scripts/fetch-models.sh` instead of repeating the URLs in five
+`RUN curl` layers; add `server.proxy` for `/api` and `/config` so `npm run dev`
+becomes a real dev loop (and delete the §2 entry); move the llama GPU example
+out of the top level.
+**Supersedes:** the "mirroring startDev.sh" rationale in
+`scripts/fetch-models.sh`'s header — the dependency now runs the other way.
+
+---
+
+## 2026-12-14 — what Docker creates on a fresh host, and why `config.toml` is the one that breaks
+
+**Context:** The user asked whether `data/`, `plugins/` and the models have to
+be created by hand before `docker compose up` on a new host. Verified
+empirically on the `services` box (**Docker 29.8.1, Compose v5.5.1**, Debian,
+no SELinux) with a throwaway compose file replicating the project's four
+mounts, using the real project image and **no host path pre-created**.
+**Findings:**
+- Docker auto-creates **every missing bind-mount source as a root-owned
+  directory** (`0755 root:root`). Nothing needs `mkdir` by hand.
+- `./data` and `./plugins` are directories on both sides, so they mount fine and
+  the app uses them immediately (`routes.py`'s and the registry's lazy `mkdir`
+  become no-ops). Side effect: on the host those dirs are **root-owned**, and so
+  is everything the container writes into `./data` (`chat.db`, icons) — reading
+  or cleaning it from the host needs root.
+- `models_data:/app/models` is a **named volume**: created automatically, and on
+  first use Docker copies the image's baked model tree into it — that is why a
+  fresh host already has Piper / Parakeet / Silero / Whisper. Anything added
+  later (e.g. `lexicon-en-us.txt`) exists *only* in the volume and is lost on
+  `docker compose down -v`.
+- `./config.toml:/app/config.toml` is the one that breaks. The image has a
+  **regular file** there (`COPY config.example.toml config.toml`), Docker
+  creates the missing source as a **directory**, and the mount is rejected:
+  `Error response from daemon: … error mounting "…/config.toml" to rootfs at
+  "/app/config.toml": not a directory: Are you trying to mount a directory onto
+  a file (or vice-versa)?` This is at container-create time, so
+  `backend/entrypoint.sh`'s friendly `[entrypoint] ERROR: /app/config.toml is
+  not a readable file` message is **never reached** — the user sees only the
+  daemon error.
+- Recovery trap: while the directory exists, `cp config.example.toml
+  config.toml` copies *into* it (`config.toml/config.example.toml`) and the next
+  `up` fails identically. `rmdir config.toml` succeeds without sudo even though
+  the dir is root-owned (removal needs write on the *parent*, which the compose
+  user owns), and it is safe precisely because `rmdir` refuses non-empty dirs.
+**Decision:** `start.sh` now pre-flights this — if `config.toml` is a directory
+it prints the exact recovery commands and exits 1; if it is absent it does the
+`cp` for you, says so, and continues. `README.md`'s "the image bakes in
+`config.example.toml` … so a fresh clone runs without this step" was corrected:
+true for `docker run` with no mount, false for compose, which mounts
+unconditionally.
+**Measured:** all four mount states observed on a real daemon (host dir listing
+before/after, `stat` inside the container, the raw mount error). The `start.sh`
+guard was exercised against all three host states (missing / directory / file)
+by extracting the block and running it in a temp dir. `node
+scripts/check-agents.mjs` → 20 passed, 0 skipped, 0 failed.
+**Supersedes:** none. Side observation, deliberately not changed: the `:Z` flag
+on the *named* volume makes Compose v5 warn `mount of type \`volume\` should not
+define \`bind\` option` on every run — harmless, and SELinux hosts may want the
+relabel.
+
+---
+
+## 2026-12-14 — check-agents must not pin counts of gitignored, per-machine files
+
+**Context:** After copying the `services` deployment's `config.toml` onto the
+local box, `check-agents.mjs` failed with "website entries: AGENTS.md says 28,
+config.toml has 29" and the matching `new_tab = true` count. The user objected:
+the number of `[[websites.entries]]` (and icons) *will* change — it is a
+personal, gitignored file. The same conversation then flagged the two remaining
+`plugins/`-dependent checks, which were only passing-by-skip and existed solely
+to police the bundled example plugin.
+**Decision:** Delete every check whose subject is gitignored, per-machine
+content: website-entry count, `new_tab = true` count, `data/icons` PNG count,
+and the `nnoel-time-plugin` backend/frontend `id`-mismatch check. Re-scope the
+`.tsx` count to **tracked `frontend/src` only** (6 files), so plugin panels
+under gitignored `plugins/` no longer participate. Rewrite §3 to describe those
+fields' *semantics* (`new_tab` true→`window.open`, false→iframe) with an
+explicit "count not documented and is not checked — do not add one."
+**Why:** `config.toml`, `data/icons/` and `plugins/` are gitignored and
+per-machine. A freshness check that fails whenever a user edits their own
+bookmarks, or that assumes one particular plugin is installed, is noise that
+trains sessions to ignore the tool — the opposite of the checker's purpose. A
+pinned number can only ever match one machine, so it was never a real
+cross-machine invariant. What remains are tracked-file invariants
+(requirements.txt, Dockerfile py pin, tsconfig strictness, §9 reverted-change
+guards, the dispose-detaches guard, doc budgets), which is the actual contract.
+(My earlier "skip when the config is a zero-entry template" was a band-aid that
+still failed the moment a real, differently-sized config appeared.)
+**Measured:** Not a perf claim. `node scripts/check-agents.mjs` → **20 passed,
+0 skipped, 0 failed** (was 2 spurious fails + 2 permanent skips).
+**Supersedes:** "check-agents: skip checks that read a personal gitignored
+file" in full, and the website/icon/plugin count claims formerly in §3 and §11.6.
+
+---
+
+## 2026-12-14 — auto-create `plugins/` so local dev mirrors the Docker layout
+
+**Context:** `data/` appears by itself on first run (`routes.py` does
+`DB_DIR.mkdir(parents=True, exist_ok=True)` at import) and the Docker image
+does `RUN mkdir -p /app/plugins`, but plain `python backend/server.py` created
+neither `plugins/` nor anything to put a plugin in — dev and container had
+different directory layouts, and a dev wanting to add a plugin had to `mkdir`
+it by hand first.
+**Decision:** `_setup_plugins_path()` in `backend/plugins/registry.py` now does
+`_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)` before discovery, wrapped in
+`try/except OSError` (a read-only mount or bad `NNOEL_PLUGINS_DIR` logs a
+warning and yields zero plugins instead of crashing the server).
+**Why:** Parity between execution paths, per the user's "local dev state should
+function similar to the docker execution so everything is accounted for." An
+empty `plugins/` is not an error — discovery already reports "Loaded 0
+plugin(s)". `mkdir(parents=True, exist_ok=True)` is idempotent, so the Docker
+volume mount is unaffected.
+**Measured:** Not a perf claim. With no `plugins/` present, importing and
+calling `discover()` created `/…/plugins` and returned `[]`
+("Loaded 0 plugin(s): (none)"); `git status` stays clean because `plugins/` is
+gitignored.
+**Supersedes:** / (complements the entry above: with `plugins/` always present,
+checks that keyed their skip on its absence would have started failing — that
+class of check was removed instead).
+
+---
+
 ## 2026-12-14 — Piper TTS silently produced no audio under sherpa-onnx v2.x
 
 **Context:** During a clean Track-B setup (`pip install -r

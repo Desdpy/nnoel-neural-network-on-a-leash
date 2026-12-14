@@ -65,10 +65,14 @@ gitignored, so your personal settings stay out of the repo:
 cp config.example.toml config.toml
 ```
 
-`config.toml` is the only config file the app reads (no fallback). In the
-dev compose setup it is bind-mounted into the container, so edits apply on
-`docker compose restart` with no rebuild; the image itself bakes in
-`config.example.toml` as the default, so a fresh clone runs without this step.
+`config.toml` is the only config file the app reads (no fallback). The compose
+files bind-mount it into the container, so edits apply on
+`docker compose restart` with no rebuild — so **create it before the first
+`docker compose up`**. Docker auto-creates a missing bind-mount source as a
+*directory*, and the image has a regular file at `/app/config.toml`, so the
+container fails to start with a mount error. (`./start.sh` creates the file for
+you; the image's baked-in default only applies when you run the image with no
+mount at all.)
 
 ```toml
 [server]
@@ -106,20 +110,30 @@ cd frontend && npm run build
 
 ### 5. Start
 
-```bash
-cd backend && python server.py
-```
-or
-```bash
-./startProd.sh
-```
+Two supported loops. **Without Docker** — builds the frontend, fetches the
+voice models into `models/`, then runs the backend, which serves both the API
+and `frontend/dist` on one port:
 
 ```bash
-docker compose -f docker-compose.prod.yml up --build
+./startDev.sh
 ```
 
+It needs `backend/.venv` to already exist (it prints the two commands to create
+it if not). `npm run dev` on its own is not a working loop: `vite.config.ts`
+sets no proxy, so `/config` 404s from :5173 and the globe renders empty.
+
+**With Docker** — prebuilt image from ghcr.io. `./start.sh` checks Docker,
+Compose and `config.toml`, then runs `docker compose up` against
+`docker-compose.yml`:
+
 ```bash
-clone, cd frontend && npm install, ./startProd.sh.
+./start.sh
+```
+
+To build the image from source instead of pulling it (same mounts, `build: .`):
+
+```bash
+docker compose -f docker-compose.dev.yml up --build
 ```
 
 Open the web UI at `http://{host}:{port}` (see `config.toml`).
@@ -243,9 +257,9 @@ docker compose restart nnoel
 > # [entrypoint] User frontend plugins detected, rebuilding bundle...
 > ```
 
-**With the from-source image (`docker-compose.prod.yml`)**: same as above, but you can also bake the plugin into the image by re-running `docker compose -f docker-compose.prod.yml up --build`.
+**With the from-source image (`docker-compose.dev.yml`)**: identical at runtime. Note that `--build` does *not* bake plugins into the image either — `.dockerignore` strips `plugins/` from the build context on purpose, so even a from-source build gets them through the `./plugins` mount.
 
-**Local dev (no Docker)**: just build and run — the Vite glob picks plugins up directly from `plugins/`, no sync needed.
+**Local dev (no Docker)**: `./startDev.sh` does the build and the run in one step — the Vite glob picks plugins up directly from `plugins/`, no sync needed.
 
 ```bash
 cd frontend && npm run build
@@ -255,7 +269,7 @@ cd .. && python3 backend/server.py
 ### Discovery mechanism (summary)
 
 - **Backend**: `backend/plugins/registry.py` walks `plugins/<id>/backend/plugin.py` at server startup, imports each as `nnoel_plugins.<id>.backend.plugin` via a synthetic parent module, and aggregates.
-- **Frontend**: `frontend/src/plugins/registry.ts` uses Vite's `import.meta.glob("../../../plugins/*/frontend/index.{ts,tsx}")` to pick up every plugin's entry point at build time. The same glob works in dev, `startProd.sh`, and the container — in Docker the `./plugins:/app/plugins` volume mount makes the host's plugin dir visible at the path the glob expects.
+- **Frontend**: `frontend/src/plugins/registry.ts` uses Vite's `import.meta.glob("../../../plugins/*/frontend/index.{ts,tsx}")` to pick up every plugin's entry point at build time. The same glob works in dev (`vite dev`), via `./startDev.sh`, and in the container — in Docker the `./plugins:/app/plugins` volume mount makes the host's plugin dir visible at the path the glob expects.
 
 ### URL namespace
 

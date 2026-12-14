@@ -18,9 +18,12 @@ models/
 **/models
 .mypy_cache/
 .pytest_cache/
+# Host-side launchers and compose files: the image never needs them (its CMD is
+# ``backend/entrypoint.sh``) and they all reference host paths. Glob covers the
+# prebuilt-image file, the build-from-source file and the llama example.
 start.sh
-docker-compose.yml
-docker-compose.prod.yml
+startDev.sh
+docker-compose*.yml
 
 # --- plugin hotload: strip the co-located host plugin staging dir
 # from the build context so the image is barebones. Users supply

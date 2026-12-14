@@ -51,3 +51,11 @@ plugins/
 # your personal settings. The app reads only this file; it is gitignored
 # so those settings are never committed.
 config.toml
+# Point-in-time copies taken before editing it, e.g.
+#   cp -a config.toml config.toml.bak.$(date +%Y%m%d-%H%M%S)
+#   cp -a config.toml config.toml.local-dev.bak.$(date +%Y%m%d-%H%M%S)
+# They sit next to the live file, hold the same personal settings, and
+# accumulate freely, so *every* derivative of `config.toml` is ignored rather
+# than one exact filename. The tracked template is `config.example.toml`, a
+# different name, so it stays in git.
+config.toml.*

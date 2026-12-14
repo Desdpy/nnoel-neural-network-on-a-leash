@@ -159,8 +159,6 @@ Also stale, found elsewhere:
   manifest into the Vite project. It does not.
 - `plugins/nnoel-time-plugin/backend/plugin.py` docstrings reference
   `plugins/time/` and `frontend/src/plugins/time/index.js` — neither exists.
-- `.dockerignore` lists `docker-compose.prod.yml`; the real file is
-  `docker-compose.dev.yml`.
 - `frontend/src/api/config.ts` comments say "the Vite proxy forwards
   `/api/*` and `/config` to the backend (configured in `vite.config.ts`)".
   **There is no proxy** — `vite.config.ts` sets only `server.host`. So
@@ -194,14 +192,14 @@ Dependencies (`backend/requirements.txt`, **all unpinned**): `fastapi`,
 `loguru`. **Note: `loguru` is listed but unused** — `backend/log.py` uses
 stdlib `logging`.
 
-Endpoints: `GET /config`, `GET /icons/{name}`, `GET /ping` (503 if the LLM
-isn't loaded), `POST /chat` (NDND stream: `token`/`audio`/`audio_end`/
-`tool_call`/`tool_result`/`done`), `GET /api/chat` (paginated), `POST
-/tools/{name}`, `WS /ws/stt`. `MAX_TOOL_ITERATIONS = 5` per turn.
+Endpoints: `GET /config`, `GET /icons/{name}`, `GET /ping` (⚠️ always 200 — it
+never contacts the LLM, §4.12), `POST /chat` (NDND stream: `token`/`audio`/
+`audio_end`/`tool_call`/`tool_result`/`done`), `GET /api/chat` (paginated),
+`POST /tools/{name}`, `WS /ws/stt`. `MAX_TOOL_ITERATIONS = 5` per turn.
 
 ### Frontend (`frontend/src/`)
 
-Only **7** `.tsx` files exist:
+Only **6** `.tsx` files exist under `frontend/src`:
 
 | File | Role |
 |---|---|
@@ -211,7 +209,10 @@ Only **7** `.tsx` files exist:
 | `components/MenuSphere/index.tsx` | The 3D menu globe — the primary UI surface |
 | `components/Chat/index.tsx` | Draggable avatar with inertia (no webcam) |
 | `components/Settings/index.tsx` | Core menu entry; renders as an overlay panel |
-| `../../plugins/nnoel-time-plugin/frontend/index.tsx` | Plugin panel (currently a placeholder `<div>`) |
+
+Plugin panels are separate: each lives at `plugins/<id>/frontend/index.tsx`
+(gitignored, per-user), is discovered by glob, and is **not counted** here —
+plugins come and go, so nothing pins how many `.tsx` they contribute.
 
 `MenuSphere/` is split across modules: `constants.ts` (palette, glow
 texture, Fibonacci lattice), `sceneSetup.ts` (renderers/scene/camera/
@@ -231,21 +232,28 @@ centre ball), `buildSatellite.ts`, `distributeSatellites.ts`,
 - **Backend discovery**: walks `plugins/<id>/backend/plugin.py`, reads a
   module-level `plugin` attribute, structurally checks it against the
   `Plugin` Protocol, sorts by `id`.
-- **Known id mismatch** — see §10.
+- **`plugins/` is auto-created** (lazy `mkdir(parents=True, exist_ok=True)` in
+  `registry.py`) so a plain `python backend/server.py` has the same layout as
+  the Docker image (`RUN mkdir -p /app/plugins`). An empty dir just means zero
+  plugins — nothing assumes any particular plugin exists.
 
 ### Config
 
 - `config.toml` is **gitignored**; `config.example.toml` is the tracked
   template. It ships **0** website entries (one fully commented example).
-- The live `config.toml` has **28** `[[websites.entries]]`: **19 with
-  `new_tab = true`** (handed to `window.open`), **9 with `new_tab = false`**
-  (embedded as a sandboxed iframe).
-- Icons live in `data/icons/` (23 PNGs, no SVGs). `config.py` validates
+- Each `[[websites.entries]]` in `config.toml` becomes one satellite. `new_tab
+  = true` → opened with `window.open`; `new_tab = false` (or omitted) →
+  embedded as a sandboxed iframe. The set of entries is per-user and gitignored,
+  so **the count is not documented and is not checked** — do not add a check or
+  a number for it.
+- Icons live in `data/icons/` (gitignored, per-user — count not pinned).
+  `config.py` validates
   that an icon is a bare `.png`/`.svg` filename that exists, and returns
   `None` (→ globe fallback) rather than raising. **A missing icon must
   never be fatal.**
-- `data/` and `models/` are both gitignored, and so is **`plugins/`** —
-  the bundled `nnoel-time-plugin` is not tracked by git.
+- `data/` and `models/` are both gitignored, and so is **`plugins/`**. Both
+  `data/` and `plugins/` are created on demand at server start (see
+  `routes.py` and `registry.py`), so a fresh clone works without them.
 
 ---
 
@@ -273,9 +281,7 @@ centre ball), `buildSatellite.ts`, `distributeSatellites.ts`,
    not need to — Vite 5's default workspace-root detection already covers
    `../plugins/`. Verified 2026-10-02 by running `vite dev` and confirming
    the `import.meta.glob` in `plugins/registry.ts` expands to a real
-   `/@fs/...` import of the plugin. *(An earlier version of this file
-   claimed `server.fs.allow` was required. It was not, and
-   `scripts/check-agents.mjs` caught it.)*
+   `/@fs/...` import of the plugin.
 4. **The frontend builder stage must NOT be Alpine.** The `Dockerfile`
    header explains it: `node_modules` is copied verbatim from the glibc
    builder into the Debian runtime. Alpine installs
@@ -326,6 +332,18 @@ centre ball), `buildSatellite.ts`, `distributeSatellites.ts`,
    **zero samples** and logs `no frontend available` — no error at load time.
    `tts.py` now raises at load if the lexicon is absent. Full detail:
    `docs/DECISIONS.md`.
+11. **`docker compose up` needs a host `config.toml` *file*; `data/` and
+   `plugins/` it creates itself.** Docker makes every missing bind source a
+   root-owned **directory** — harmless for those dirs, fatal for `config.toml`,
+   since the image has a *file* at `/app/config.toml`: the container dies at
+   mount time ("mount a directory onto a file"), *before* `entrypoint.sh`'s hint
+   can run. `start.sh` guards it; bare `docker compose up` doesn't. (2026-12-14)
+12. **`llama.url` must be reachable from *inside* the container, and `/ping`
+   won't tell you it isn't.** The template's `http://localhost:11434` is the
+   container's own loopback on the default bridge, so chat dies with
+   `ConnectError` while `/ping` still returns **200**: it only calls
+   `get_llm()`, which builds an `httpx.Client` without connecting. Use the
+   compose service name (`http://llm:8080`) or the bridge gateway `172.17.0.1`.
 
 ---
 
@@ -529,26 +547,20 @@ neither. That is the pattern to learn from.
 
 ## 10. Known issues and open questions
 
-- **Plugin `id` mismatch.** `plugins/nnoel-time-plugin/backend/plugin.py`
-  declares `id = "time"`; its `frontend/index.tsx` declares
-  `id = "nnoel-time-plugin"`. Both halves' docstrings reference a
-  `plugins/time/` layout that no longer exists. The frontend `TimePanel` is
-  a placeholder `<div>` reading `nnoel-time-plugin`. Not yet reconciled.
+- **Plugin `id` mismatch**, in the gitignored example plugin (absent on a fresh
+  clone): backend `id = "time"` vs frontend `id = "nnoel-time-plugin"`, and both
+  docstrings still describe a `plugins/time/` layout. Unchecked by design (§11.6).
 - **Python version drift.** README says 3.11+, Dockerfile pins 3.12, the
   local venv is 3.13. Unpinned `requirements.txt` makes this easy to get
   wrong. **Use 3.12 to match the image.**
 - **`loguru` is a dependency but unused** — `backend/log.py` uses stdlib
   `logging`.
-- **Two fill-rate problems are known and deliberately unfixed**, because
-  fixing either changes the look. See §11.2.
 - **`Chat` still calls `setPosition` on every `pointermove`** and every
   inertia frame, causing a React re-render at pointer-event rate. It only
   needs `ref.style.transform`. Not urgent — the avatar is idle-cost-free.
 - **Not yet done:** adaptive pixel ratio (start at 1.0, step up when frames
   are comfortably fast). Would give crispness back on capable hardware
   without risking high-DPI phones. Would need hysteresis to avoid pumping.
-- `frontend/components.json` is a stale shadcn/Tailwind config. Harmless,
-  but misleading.
 
 ---
 
@@ -557,12 +569,13 @@ neither. That is the pattern to learn from.
 ### 11.1 Common
 
 ```bash
+./start.sh                              # docker compose up with the prebuilt image (checks docker + config.toml)
+docker compose -f docker-compose.dev.yml up --build   # identical, but builds the image from source
+./startDev.sh                           # no-Docker loop: build frontend, fetch models, exec backend (needs an existing backend/.venv)
+python3 backend/server.py               # backend only (run from repo root; frontend/dist must already exist)
+./scripts/fetch-models.sh               # voice models + Piper lexicon only (idempotent, starts nothing)
 npm --prefix frontend run build          # tsc && vite build — the only enforced check
-npm --prefix frontend run dev            # vite dev server
-./startDev.sh                           # build frontend, create venv, fetch models, run backend
-./start.sh                              # docker compose up (prebuilt image)
-python3 backend/server.py               # backend only (run from repo root, or STATIC_DIR must exist)
-./scripts/fetch-models.sh               # fetch voice models + Piper lexicon, standalone (no build/exec)
+npm --prefix frontend run dev            # vite alone: /config 404s without a proxy, so the globe is empty (§2)
 ```
 
 ### 11.2 Things to change only with a product decision
@@ -612,15 +625,17 @@ node scripts/check-agents.mjs --fix    # also prints the real values
 
 Zero dependencies. It verifies that AGENTS.md's countable claims still
 match the repo — the expected numbers are **parsed out of this file**, so
-editing a number here without changing the repo (or the reverse) fails.
+editing a number here without changing the repo (or the reverse) fails. It only
+ever reads **tracked** files: a check must not pin a count, or assume the
+presence of a specific entry, inside gitignored per-machine content — see
+`docs/DECISIONS.md`.
 
 It also acts as a guard on §9: if someone re-applies one of the reverted
 changes (halo trim, `MAX_PIXEL_RATIO` bump, analytic picking, removing the
 CSS2D fade, restoring `.bg-tint`) without re-measuring, this fails and
 points at the entry explaining why it was reverted. Two checks are
 self-correcting in the other direction: if the README stops containing the
-claims §2 calls stale, or the plugin `id` mismatch is ever fixed, §2/§10
-need updating.
+claims §2 calls stale, §2 needs updating.
 
 It also enforces the **size budget** (650 lines here, 3000 for
 `docs/DECISIONS.md`) and that §7 stays a pointer rather than a log. If the

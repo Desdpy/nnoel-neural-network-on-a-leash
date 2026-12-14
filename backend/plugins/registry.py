@@ -80,14 +80,21 @@ _PLUGINS_PKG = "nnoel_plugins"
 
 
 def _setup_plugins_path() -> bool:
-    """Install the synthetic parent module so plugins import cleanly.
+    """Ensure the plugins directory exists and install the synthetic
+    parent module so plugins import cleanly.
 
-    Returns ``True`` if the directory exists and the synthetic
-    package was (or already was) installed, ``False`` if the
-    directory is missing (in which case no plugins can load and
-    the caller should treat that as "zero plugins").
+    Creates ``plugins/`` if absent, so plain ``python backend/server.py``
+    matches the Docker image (which does ``RUN mkdir -p /app/plugins``) and
+    gives the app the same directory layout in every execution path —
+    mirroring how ``routes.py`` lazily creates ``data/``. An empty dir is not
+    an error: it simply yields zero plugins. Returns ``True`` on success.
     """
-    if not _PLUGINS_DIR.is_dir():
+    try:
+        _PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as err:
+        # Read-only mount or bad NNOEL_PLUGINS_DIR — treat as zero plugins
+        # rather than crashing the whole server over a missing scratch dir.
+        log.warning("Could not create plugins dir %s: %s", _PLUGINS_DIR, err)
         return False
     if _PLUGINS_PKG not in sys.modules:
         pkg = types.ModuleType(_PLUGINS_PKG)
@@ -145,7 +152,9 @@ def _discover() -> list[Plugin]:
     which is the inconsistent state the warning is meant to flag.
     """
     if not _setup_plugins_path():
-        log.info("No plugins directory at %s; running with zero plugins", _PLUGINS_DIR)
+        # Only reachable when the dir could not be created (a read-only mount
+        # or a bad NNOEL_PLUGINS_DIR); _setup_plugins_path has already warned,
+        # and discovery is best-effort, so zero plugins is the answer.
         return []
     # Key by the plugin's ``id`` attribute (NOT the folder name) —
     # the folder is just a path on disk, the ``id`` is the plugin's

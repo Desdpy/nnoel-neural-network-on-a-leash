@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
-# Fetch the voice models nnoel needs, mirroring startDev.sh, but as a
-# standalone resumable step (so you can run Track B without startDev.sh's
-# blocking server exec). Each download is skipped if its marker file exists.
+# Fetch the voice models nnoel needs. This is the single source of truth for
+# the model/lexicon URLs: ./startDev.sh calls it before exec'ing the backend,
+# and you can also run it on its own — it is resumable (each download is
+# skipped when its marker file exists) and never starts the server.
+#
+# The Docker image does NOT use this: it bakes the same models in with curl at
+# build time (see Dockerfile), and a named volume then copies them on first
+# ``docker compose up``. Keep the two lists in step if a model ever changes.
 set -e
 MODEL_DIR="models"
 
