@@ -48,6 +48,18 @@ TTS_MODEL_DIR = str(
     if Path(_raw_model_dir).is_absolute()
     else BASE_DIR / _raw_model_dir
 )
+# Piper's text frontend. sherpa-onnx v2.x removed the bundled espeak-ng
+# phonemizer and *ignores* ``data_dir``; a Piper model now needs a lexicon
+# file (words -> phonemes). English ships as a shared ``lexicon-en-us.txt``
+# fetched by ``scripts/fetch-models.sh``. See docs/DECISIONS.md.
+_raw_lexicon = config.get("tts", {}).get(
+    "lexicon", str(BASE_DIR / "models" / "tts" / "lexicon-en-us.txt")
+)
+TTS_LEXICON = str(
+    Path(_raw_lexicon)
+    if Path(_raw_lexicon).is_absolute()
+    else BASE_DIR / _raw_lexicon
+)
 TTS_MIN_CHARS = int(config.get("tts", {}).get("min_chars", 12))
 TTS_MAX_CHARS = int(config.get("tts", {}).get("max_chars", 140))
 TTS_FIRST_CHUNK_WORDS = int(config.get("tts", {}).get("adaptive_first_chunk_words", 4))

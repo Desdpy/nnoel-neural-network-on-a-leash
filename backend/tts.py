@@ -32,6 +32,7 @@ import numpy as np
 
 from config import (
     TTS_ENABLED,
+    TTS_LEXICON,
     TTS_MODEL_DIR,
     TTS_NUM_THREADS,
     TTS_PITCH,
@@ -81,7 +82,7 @@ class PiperTTS:
     ``synthesize()`` concurrently.
     """
 
-    def __init__(self, speed: float, pitch: float, num_threads: int, model_dir: str) -> None:
+    def __init__(self, speed: float, pitch: float, num_threads: int, model_dir: str, lexicon: str = "") -> None:
         import sherpa_onnx
 
         model_path = Path(model_dir)
@@ -92,29 +93,43 @@ class PiperTTS:
             raise FileNotFoundError(f"No Piper ONNX model found in {model_path}")
 
         tokens_file = model_path / "tokens.txt"
-        data_dir = model_path / "espeak-ng-data"
 
         if not tokens_file.exists():
             raise FileNotFoundError(f"tokens.txt not found in {model_path}")
-        if not data_dir.exists():
-            raise FileNotFoundError(f"espeak-ng-data/ not found in {model_path}")
+
+        # sherpa-onnx v2.x dropped espeak-ng/piper-phonemize from the binary
+        # and deprecated ``data_dir`` (it is ignored, with a warning). A Piper
+        # VITS model's text frontend is now a lexicon file; without one,
+        # ``generate()`` logs "no frontend available" and silently returns
+        # ZERO samples — the failure is invisible at load time, so we fail
+        # loudly here instead. Fetch the English lexicon via
+        # ``scripts/fetch-models.sh`` (→ models/tts/lexicon-en-us.txt).
+        lexicon_file = Path(lexicon) if lexicon else None
+        if lexicon_file is None or not lexicon_file.exists():
+            raise FileNotFoundError(
+                "Piper TTS needs a text lexicon (sherpa-onnx v2 removed the "
+                f"built-in espeak-ng phonemizer). Set [tts].lexicon in "
+                f"config.toml — looked in {lexicon_file!r}. English: run "
+                "scripts/fetch-models.sh to create models/tts/lexicon-en-us.txt."
+            )
 
         self._speed = float(speed)
         self._pitch = float(pitch)
 
         log.info(
             "loading Piper TTS via sherpa-onnx "
-            "(speed=%.2f pitch=%.1f semitones num_threads=%d model=%s)",
+            "(speed=%.2f pitch=%.1f semitones num_threads=%d model=%s lexicon=%s)",
             self._speed,
             self._pitch,
             num_threads,
             onnx_file.name,
+            lexicon_file.name,
         )
 
         vits_config = sherpa_onnx.OfflineTtsVitsModelConfig(
             model=str(onnx_file),
             tokens=str(tokens_file),
-            data_dir=str(data_dir),
+            lexicon=str(lexicon_file),
         )
         model_config = sherpa_onnx.OfflineTtsModelConfig(
             vits=vits_config,
@@ -174,6 +189,7 @@ def get_tts() -> PiperTTS | None:
                     pitch=TTS_PITCH,
                     num_threads=TTS_NUM_THREADS,
                     model_dir=TTS_MODEL_DIR,
+                    lexicon=TTS_LEXICON,
                 )
             except Exception as err:
                 log.exception("Failed to load Piper TTS: %s", err)

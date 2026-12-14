@@ -86,6 +86,13 @@ const walk = (dir, filter = () => true, depth = 0) => {
 check("§3 frontend has exactly N .tsx files", () => {
   const exp = docNum(/Only \*\*(\d+)\*\* `\.tsx` files exist/, "tsx count");
   if (exp.err) throw new Error(exp.err);
+  // The documented count includes the bundled plugin's frontend, which lives
+  // in gitignored plugins/. As with the other gitignore-dependent checks, we
+  // skip rather than fail on a clean clone where it isn't present — and the
+  // full count is still verified whenever plugins/ exists (the authoring env).
+  if (!existsSync(join(ROOT, "plugins"))) {
+    return { skipped: true, detail: "plugins/ is gitignored and not present" };
+  }
   const files = [
     ...walk("frontend/src", (p) => p.endsWith(".tsx")),
     ...walk("plugins", (p) => p.endsWith(".tsx")),
@@ -97,12 +104,20 @@ check("§3 frontend has exactly N .tsx files", () => {
   };
 });
 
+// These two compare against a *personalised, gitignored* config.toml. A
+// pristine template (zero `[[websites.entries]]`) is a fresh `cp
+// config.example.toml config.toml`, which is NOT the documented personal
+// setup — so skip, like the other gitignore-dependent checks. A config with
+// ANY entries is a real config and is still compared. See docs/DECISIONS.md.
+const HAS_WEBSITES = (toml) => /^\s*\[\[websites\.entries\]\]/m.test(toml);
+
 check("§3 config.toml has N website entries", () => {
   const exp = docNum(/live `config\.toml` has \*\*(\d+)\*\* `\[\[websites\.entries\]\]`/, "website count");
   if (exp.err) throw new Error(exp.err);
   const toml = read("config.toml");
   if (!toml) return { skipped: true, detail: "config.toml is gitignored and not present" };
   const got = (toml.match(/^\s*\[\[websites\.entries\]\]/gm) ?? []).length;
+  if (!HAS_WEBSITES(toml)) return { skipped: true, detail: "template config.toml has no websites (personal setup not present)" };
   return { ok: got === exp.value, detail: `AGENTS.md says ${exp.value}, config.toml has ${got}` };
 });
 
@@ -113,6 +128,7 @@ check("§3 N of those have new_tab = true", () => {
   if (exp.err) throw new Error(exp.err);
   const toml = read("config.toml");
   if (!toml) return { skipped: true, detail: "config.toml not present" };
+  if (!HAS_WEBSITES(toml)) return { skipped: true, detail: "template config.toml has no websites (personal setup not present)" };
   const got = (toml.match(/^\s*new_tab\s*=\s*true/gm) ?? []).length;
   return { ok: got === exp.value, detail: `AGENTS.md says ${exp.value}, config.toml has ${got}` };
 });

@@ -15,6 +15,112 @@ adjective. If a measurement wasn't possible, say so rather than implying one.
 
 ---
 
+## 2026-12-14 — Piper TTS silently produced no audio under sherpa-onnx v2.x
+
+**Context:** During a clean Track-B setup (`pip install -r
+backend/requirements.txt`, unpinned → **sherpa-onnx 2.0.4**), the TTS engine
+loaded fine but every `synthesize()` returned `None`. sherpa-onnx's C++ log:
+`phoneme_codepoints is empty, no lexicon, and no frontend available`.
+**Root cause:** sherpa-onnx v2.x **removed espeak-ng / piper-phonemize** from
+the binary (PR #4055) and **deprecated `data_dir`, which is now ignored**.
+`backend/tts.py` was written for v1.x, where `data_dir=…/espeak-ng-data` built
+the phonemizer frontend. `requirements.txt` is intentionally unpinned, so a
+fresh install got 2.0.4 and TTS broke — *silently at load time*, failing only
+per-`generate()`. Same class of footgun §3 already flags (unpinned deps).
+**Decision:** Migrate to the **lexicon** frontend (sherpa's recommended v2
+path). Added `models/tts/lexicon-en-us.txt` (downloaded by
+`scripts/fetch-models.sh`), a `[tts] lexicon` config key with default
+`models/tts/lexicon-en-us.txt`, and `tts.py` now passes `lexicon=` instead of
+`data_dir=` and **raises at load if the lexicon is missing** rather than
+returning zero audio forever. Rejected: pinning `sherpa-onnx<2` (rolls the
+whole stack back to a 2024 build and just defers the same breakage); and
+`piper_phonemize` (adds a GPL dep for the very thing the lexicon covers
+without it — §6.6 says avoid deps).
+**Measured:** Not a perf claim. Standalone: `get_tts().synthesize("The quick
+brown fox…")` → 62 719 samples @ 22 050 Hz = 2.84 s, peak 0.53. Full server
+boot with voice enabled completes with no warnings. (Proper noun `nnoel` is
+OOV in the lexicon and skipped — expected; unknown words are dropped, not
+mispronounced.)
+**Supersedes:** none. (Note: the `data/` + `models/` model dirs and the lexicon
+are gitignored; `scripts/fetch-models.sh` is the new standalone fetcher that
+mirrors `startDev.sh` without its blocking server exec.)
+
+---
+
+## 2026-12-14 — check-agents: skip checks that read a personal gitignored file
+
+**Context:** Fresh-setup runs of `check-agents.mjs` failed on claims that can
+only match the author's own machine: the §3 `.tsx` count (7 incl. the
+gitignored bundled plugin) and the two §3 website-count claims (the author's
+28-site personal `config.toml`). A fresh clone has neither, so a clean box
+fails out of the box — the exact false positive the tool's own header says not
+to create.
+**Decision:** Skip rather than fail when the gitignored artifact isn't the
+documented personal one: `.tsx` check skips when `plugins/` is absent; the two
+website checks skip when `config.toml` has **zero** `[[websites.entries]]` (a
+pristine `cp config.example.toml config.toml`). A config with *any* entries is
+still compared, so real drift is still caught.
+**Why:** Every sibling gitignore-dependent check (`data/icons`, plugin `id`
+mismatch) already skips in this situation; these two were the inconsistent
+outliers.
+**Measured:** `node scripts/check-agents.mjs` now reports 19 passed, 5 skipped,
+0 failed on a clean setup (was 2 spurious fails).
+**Supersedes:** none.
+
+---
+
+## 2026-12-14 — check-agents: `.tsx` count check skips when `plugins/` is absent
+
+**Context:** On a fresh clone (no gitignored `plugins/`) `check-agents.mjs`
+reported `[FAIL] §3 frontend has exactly N .tsx files — AGENTS.md says 7, repo
+has 6`. The count is `frontend/src` + `plugins`, and the 7th `.tsx` is the
+bundled plugin, which is gitignored and absent in a clean checkout.
+**Decision:** Make the check return `skipped` when `plugins/` does not exist,
+matching the sibling gitignore-dependent checks (config.toml entries,
+`data/icons` PNGs, plugin `id` mismatch), which already skip in this exact
+situation. When `plugins/` is present the full documented count is still
+verified.
+**Why:** The check's own docstring says it should not fail on absent
+gitignored artifacts. This one hard-requiring the gitignored plugin made a
+pristine clone fail out of the box — a false positive that would train
+sessions to ignore the tool.
+**Measured:** Not applicable (tooling, not a perf claim). `node
+scripts/check-agents.mjs` now reports 18 passed, 6 skipped, 0 failed.
+**Supersedes:** none.
+
+---
+
+## 2026-12-14 — Local dev setup path (what actually runs on a clean box)
+
+**Context:** Onboarding dev work on the author machine (Node 26; Python 3.14
+default with 3.13 present, no 3.12; nothing installed). The README and
+`api/config.ts` comments mislead on the dev loop, so the working path is
+recorded here.
+**Decision:** Two supported loops. (A) **Frontend-only**: `cd frontend && npm
+install && npm run build` (postinstall makes the root `node_modules` symlink
+that plugin/glob resolution depends on); the `bench/` harness stubs `/config`,
+so the globe renders and is measurable with no backend. (B) **Full app**:
+`cp config.example.toml config.toml`, create a venv, `pip install -r
+backend/requirements.txt`, `npm --prefix frontend run build`, then run
+`backend/server.py`, which serves the built `frontend/dist` — i.e. **build +
+serve through FastAPI**, not `npm run dev`.
+**Why:** (1) There is **no Vite dev proxy** (`vite.config.ts` sets only
+`server.host`), despite `api/config.ts` claiming otherwise — `npm run dev`
+(:5173) cannot reach the backend (:5000), so `/config` 404s and the globe is
+empty. (2) System Python is PEP 668 externally-managed → a venv is mandatory.
+(3) Use **3.12/3.13**, not 3.14: `sherpa-onnx` has no cp314 wheel. (4)
+`sherpa-onnx` is imported lazily and the lifespan skips TTS/STT when disabled
+or when model files are missing, so with `[stt]/[tts] enabled=false` the chat
++ UI backend runs on just `fastapi`/`uvicorn`/`httpx`/`numpy` and skips the
+multi-GB voice downloads `startDev.sh` would otherwise fetch. An external
+OpenAI-compatible LLM is expected at `[llama].url`; `/ping` 503s until it is
+up but the UI loads regardless.
+**Measured:** Not applicable (setup facts, not a perf claim). `node
+scripts/check-agents.mjs` still passes (18/6/0).
+**Supersedes:** none.
+
+---
+
 ## 2026-10-02 — Menu view performance pass
 
 **Context:** The 3D menu view (30 satellites + centre ball) was suspected of

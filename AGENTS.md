@@ -161,6 +161,12 @@ Also stale, found elsewhere:
   `plugins/time/` and `frontend/src/plugins/time/index.js` — neither exists.
 - `.dockerignore` lists `docker-compose.prod.yml`; the real file is
   `docker-compose.dev.yml`.
+- `frontend/src/api/config.ts` comments say "the Vite proxy forwards
+  `/api/*` and `/config` to the backend (configured in `vite.config.ts`)".
+  **There is no proxy** — `vite.config.ts` sets only `server.host`. So
+  `npm run dev` (:5173) cannot reach the backend (:5000); `/config` 404s
+  and the globe renders empty. The working dev loop is build + serve via
+  FastAPI (what `startDev.sh` does), or add a `server.proxy` yourself.
 
 **Trustworthy:** `frontend/bench/README.md` (§8), and this file.
 
@@ -302,6 +308,24 @@ centre ball), `buildSatellite.ts`, `distributeSatellites.ts`,
    This only became reachable when satellites started being rebuilt *in
    place* inside a persistent `world` group (§7); before that the whole
    scene was recreated and stale objects were dropped with it.
+9. **Dev-environment setup constraints (measured 2026-12-14 on the author
+   box).** (a) System Python is PEP 668 "externally managed" — always use a
+   venv. (b) Target **Python 3.12/3.13**, not 3.14: `sherpa-onnx` ships no
+   cp314 wheel, so voice deps won't install on 3.14. (c) `sherpa-onnx` is
+   imported **lazily** (inside functions) and the lifespan skips TTS/STT
+   when disabled or when model files are absent — so with
+   `[stt] enabled=false` and `[tts] enabled=false` the backend runs without
+   sherpa-onnx or any of the multi-GB voice models. Only `fastapi`,
+   `uvicorn`, `httpx`, `numpy` are then load-bearing for the chat/UI path.
+   See the new dev-guide entry in `docs/DECISIONS.md`.
+10. **Piper TTS is silent unless a lexicon is present (sherpa-onnx v2.x).**
+   v2 removed the bundled espeak-ng phonemizer and now **ignores `data_dir`**;
+   the frontend is a lexicon file (`[tts].lexicon`, default
+   `models/tts/lexicon-en-us.txt`, fetched by `scripts/fetch-models.sh`). With
+   the lexicon missing, `OfflineTts` loads fine but every `generate()` returns
+   **zero samples** and logs `no frontend available` — no error at load time.
+   `tts.py` now raises at load if the lexicon is absent. Full detail:
+   `docs/DECISIONS.md`.
 
 ---
 
@@ -537,7 +561,8 @@ npm --prefix frontend run build          # tsc && vite build — the only enforc
 npm --prefix frontend run dev            # vite dev server
 ./startDev.sh                           # build frontend, create venv, fetch models, run backend
 ./start.sh                              # docker compose up (prebuilt image)
-python3 backend/server.py               # backend only
+python3 backend/server.py               # backend only (run from repo root, or STATIC_DIR must exist)
+./scripts/fetch-models.sh               # fetch voice models + Piper lexicon, standalone (no build/exec)
 ```
 
 ### 11.2 Things to change only with a product decision

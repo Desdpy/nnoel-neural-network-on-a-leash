@@ -60,6 +60,11 @@ workers = 1
 speed = 1.2
 pitch = 2.0
 model_dir = "models/tts/vits-piper-en_US-amy-medium"
+# Piper text frontend. sherpa-onnx v2.x removed the bundled espeak-ng
+# phonemizer, so a lexicon (words -> phonemes) is now required; without it
+# synthesis silently yields no audio. English ships as one shared file
+# (fetched by scripts/fetch-models.sh). Unknown words are skipped.
+lexicon = "models/tts/lexicon-en-us.txt"
 # --- Streaming chunking ---
 min_chars = 12
 max_chars = 140
